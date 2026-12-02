@@ -1,0 +1,9 @@
+.env
+.env.*
+.streamlit/secrets.toml
+*.pem
+*.key
+__pycache__/
+*.py[cod]
+dados_analise_critica/
+*.csv
