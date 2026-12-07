@@ -1,4 +1,7 @@
+Plaintext
 streamlit
+google-genai
 pandas
 pydantic
-google-genai
+SQLAlchemy
+psycopg2-binary
