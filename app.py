@@ -1,11 +1,13 @@
 import base64
 from datetime import datetime, timedelta, timezone
+from email.message import EmailMessage
 import hashlib
 import hmac
 import json
 import os
 import re
 import secrets
+import smtplib
 from google import genai
 from google.genai import types
 import pandas as pd
@@ -120,16 +122,81 @@ def obter_logo_base64() -> tuple[str | None, str]:
 
 
 # -------------------------------------------------------------
-# CONTROLE DE ACESSO (@metalabne.com)
+# CONTROLE DE ACESSO (LISTA DE E-MAILS AUTORIZADOS + OTP POR E-MAIL)
 # -------------------------------------------------------------
+EMAILS_PERMITIDOS_PADRAO = {
+    "qualidade@metalabne.com",
+    "tecnico.cpm@metalabne.com",
+    "pedropedrosa@metalabne.com",
+    "joaomorais@metalabne.com",
+}
+
+
+def obter_emails_autorizados() -> set[str]:
+    permitidos = set(EMAILS_PERMITIDOS_PADRAO)
+    extra = _ler_segredo("EMAILS_AUTORIZADOS", "")
+    if extra:
+        for item in re.split(r"[,;\n]+", extra):
+            limpo = item.strip().lower()
+            if limpo:
+                permitidos.add(limpo)
+    return permitidos
+
+
 def _email_autorizado(email: str | None) -> bool:
     if not email:
         return False
-    return email.strip().lower().endswith(obter_dominio_permitido())
+    email_limpo = email.strip().lower()
+    return email_limpo.endswith(obter_dominio_permitido()) and (
+        email_limpo in obter_emails_autorizados()
+    )
 
 
 def _hash_codigo(codigo: str, sal: str) -> str:
     return hashlib.sha256(f"{sal}:{codigo}".encode("utf-8")).hexdigest()
+
+
+def _enviar_codigo_por_email(destinatario: str, codigo: str) -> tuple[bool, str]:
+    host = _ler_segredo("SMTP_HOST", "")
+    porta_str = _ler_segredo("SMTP_PORT", "587")
+    usuario = _ler_segredo("SMTP_USER", "")
+    senha = _ler_segredo("SMTP_PASSWORD", "")
+    remetente = _ler_segredo("SMTP_FROM", usuario)
+
+    if not all([host, usuario, senha, destinatario]):
+        return (
+            False,
+            "Configuração SMTP incompleta nos Secrets (SMTP_HOST, SMTP_USER, SMTP_PASSWORD).",
+        )
+
+    try:
+        porta = int(porta_str)
+    except ValueError:
+        porta = 587
+
+    msg = EmailMessage()
+    msg["Subject"] = "Código de Acesso — METALAB SGQ"
+    msg["From"] = remetente or usuario
+    msg["To"] = destinatario
+    msg.set_content(
+        f"Seu código de acesso ao sistema METALAB SGQ é: {codigo}\n"
+        "Este código é válido por 10 minutos."
+    )
+
+    try:
+        with smtplib.SMTP(host, porta, timeout=15) as servidor:
+            servidor.ehlo()
+            if porta != 465:
+                servidor.starttls()
+                servidor.ehlo()
+            servidor.login(usuario, senha)
+            servidor.send_message(msg)
+        return (
+            True,
+            f"Código enviado para {destinatario}. Verifique a caixa de entrada ou a pasta de spam.",
+        )
+    except Exception as erro:
+        return False, f"Falha ao enviar e-mail: {erro}"
 
 
 def exigir_acesso_corporativo() -> str:
@@ -141,14 +208,14 @@ def exigir_acesso_corporativo() -> str:
             email_oidc = str(getattr(st.user, "email", "") or "").strip().lower()
             if _email_autorizado(email_oidc):
                 return email_oidc
-            st.error(f"Acesso negado: apenas contas {dominio} são permitidas.")
+            st.error("Acesso negado: o teu e-mail não consta na lista de utilizadores autorizados.")
             if hasattr(st, "logout") and st.button("Sair"):
                 st.logout()
             st.stop()
     except Exception:
         pass
 
-    # 2) Sessão autenticada via verificação por código para @metalabne.com
+    # 2) Sessão autenticada via verificação por código enviado por e-mail
     usuario_sessao = str(st.session_state.get("usuario_metalab_email", "")).strip().lower()
     expiracao = st.session_state.get("usuario_metalab_expira")
     if usuario_sessao and _email_autorizado(usuario_sessao):
@@ -163,7 +230,7 @@ def exigir_acesso_corporativo() -> str:
                     background:rgba(22,34,69,0.95);border:1px solid rgba(196,209,238,0.35);">
             <h2 style="margin:0 0 8px 0;color:#FFF;">Acesso Restrito — METALAB SGQ</h2>
             <p style="margin:0;color:#C8D4EB;font-size:0.92rem;">
-                Entre com seu e-mail corporativo <strong>{dominio}</strong> para acessar de qualquer local.
+                Introduz um e-mail corporativo autorizado (<strong>{dominio}</strong>) para receber o código de acesso.
             </p>
         </div>
         """,
@@ -174,48 +241,65 @@ def exigir_acesso_corporativo() -> str:
     with col_login:
         if hasattr(st, "login"):
             try:
-                if "auth" in st.secrets and st.button("Entrar com Conta Corporativa", type="primary", use_container_width=True):
+                if "auth" in st.secrets and st.button(
+                    "Entrar com Conta Corporativa", type="primary", use_container_width=True
+                ):
                     st.login()
             except Exception:
                 pass
 
-        email_input = st.text_input(
-            f"E-mail institucional ({dominio})",
-            placeholder=f"nome{dominio}",
-            key="login_email_input",
-        ).strip().lower()
+        email_input = (
+            st.text_input(
+                f"E-mail institucional ({dominio})",
+                placeholder=f"nome{dominio}",
+                key="login_email_input",
+            )
+            .strip()
+            .lower()
+        )
 
         if st.button("Gerar Código de Acesso", type="primary"):
             if not _email_autorizado(email_input):
-                st.error(f"Use um endereço de e-mail válido terminado em {dominio}.")
+                st.error("Acesso negado: e-mail não autorizado para o sistema SGQ.")
             else:
                 codigo = f"{secrets.randbelow(900000) + 100000}"
                 sal = secrets.token_hex(16)
-                st.session_state["otp_email"] = email_input
-                st.session_state["otp_sal"] = sal
-                st.session_state["otp_hash"] = _hash_codigo(codigo, sal)
-                st.session_state["otp_expira"] = datetime.now(timezone.utc) + timedelta(minutes=10)
-                # Em produção, envie `codigo` por e-mail via SMTP/API transacional e não exiba na tela.
-                st.info(f"Código gerado para `{email_input}` (válido por 10 min): **`{codigo}`**")
+                enviado, mensagem_smtp = _enviar_codigo_por_email(email_input, codigo)
+                if enviado:
+                    st.session_state["otp_email"] = email_input
+                    st.session_state["otp_sal"] = sal
+                    st.session_state["otp_hash"] = _hash_codigo(codigo, sal)
+                    st.session_state["otp_expira"] = datetime.now(timezone.utc) + timedelta(minutes=10)
+                    st.success(mensagem_smtp)
+                else:
+                    st.error(mensagem_smtp)
 
         if "otp_hash" in st.session_state:
-            codigo_digitado = st.text_input("Digite o código de 6 dígitos", max_chars=6, key="otp_codigo_input").strip()
-            if st.button("Validar e Entrar"):
-                exp_otp = st.session_state.get("otp_expira")
-                if not isinstance(exp_otp, datetime) or datetime.now(timezone.utc) > exp_otp:
-                    st.error("Código expirado. Gere um novo código.")
-                else:
-                    esperado = st.session_state.get("otp_hash", "")
-                    sal = st.session_state.get("otp_sal", "")
-                    atual = _hash_codigo(codigo_digitado, sal)
-                    if hmac.compare_digest(esperado, atual):
-                        st.session_state["usuario_metalab_email"] = st.session_state["otp_email"]
-                        st.session_state["usuario_metalab_expira"] = datetime.now(timezone.utc) + timedelta(hours=12)
-                        for k in ("otp_email", "otp_sal", "otp_hash", "otp_expira"):
-                            st.session_state.pop(k, None)
-                        st.rerun()
+            if not _email_autorizado(st.session_state.get("otp_email")):
+                for k in ("otp_email", "otp_sal", "otp_hash", "otp_expira"):
+                    st.session_state.pop(k, None)
+            else:
+                codigo_digitado = st.text_input(
+                    "Introduz o código de 6 dígitos enviado para o teu e-mail",
+                    max_chars=6,
+                    key="otp_codigo_input",
+                ).strip()
+                if st.button("Validar e Entrar"):
+                    exp_otp = st.session_state.get("otp_expira")
+                    if not isinstance(exp_otp, datetime) or datetime.now(timezone.utc) > exp_otp:
+                        st.error("Código expirado. Gera um novo código.")
                     else:
-                        st.error("Código inválido.")
+                        esperado = st.session_state.get("otp_hash", "")
+                        sal = st.session_state.get("otp_sal", "")
+                        atual = _hash_codigo(codigo_digitado, sal)
+                        if hmac.compare_digest(esperado, atual):
+                            st.session_state["usuario_metalab_email"] = st.session_state["otp_email"]
+                            st.session_state["usuario_metalab_expira"] = datetime.now(timezone.utc) + timedelta(hours=12)
+                            for k in ("otp_email", "otp_sal", "otp_hash", "otp_expira"):
+                                st.session_state.pop(k, None)
+                            st.rerun()
+                        else:
+                            st.error("Código inválido.")
 
     st.stop()
 
@@ -854,7 +938,7 @@ with st.sidebar:
         st.markdown("### METALAB")
         st.caption("LABORATÓRIO DE ENSAIOS")
 
-    st.caption(f"Usuário: `{usuario_ativo}`")
+    st.caption(f"Utilizador: `{usuario_ativo}`")
     if st.button("Sair / Trocar conta"):
         st.session_state.pop("usuario_metalab_email", None)
         st.session_state.pop("usuario_metalab_expira", None)
