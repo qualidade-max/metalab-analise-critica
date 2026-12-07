@@ -472,6 +472,16 @@ def contar_concluidos() -> int:
         return len(session.execute(select(TarefaConcluidaModel.id)).all())
 
 
+def limpar_banco_sgq(incluir_concluidos: bool = True) -> None:
+    vazio = _normalizar_dados({})
+    salvar_dados(vazio)
+    if incluir_concluidos:
+        SessionLocal = obter_session_factory()
+        with SessionLocal() as session:
+            session.query(TarefaConcluidaModel).delete()
+            session.commit()
+
+
 # -------------------------------------------------------------
 # EXTRAÇÃO MANUAL LOCAL (FALLBACK QUANDO OS MODELOS ESTÃO SOBRECARREGADOS)
 # -------------------------------------------------------------
@@ -1292,6 +1302,35 @@ elif pasta_ativa == "inserir_reuniao":
             except Exception as e:
                 status_box.empty()
                 st.error(f"Erro ao processar reunião: {e}")
+
+    st.divider()
+    st.markdown("#### Limpar Dados do Sistema")
+    st.caption(
+        "Remove os itens distribuídos nas pastas do SGQ. Marque a confirmação para habilitar o botão."
+    )
+    apagar_concluidos = st.checkbox(
+        "Também apagar o histórico em Arquivos Concluídos",
+        value=True,
+        key="chk_apagar_concluidos",
+    )
+    confirmar_limpeza = st.checkbox(
+        "Confirmo que desejo limpar os dados de teste do SGQ",
+        key="chk_confirmar_limpeza",
+    )
+
+    if st.button(
+        "🗑️ Limpar Tudo Agora",
+        disabled=not confirmar_limpeza,
+    ):
+        try:
+            limpar_banco_sgq(incluir_concluidos=apagar_concluidos)
+            st.session_state.pop("chk_confirmar_limpeza", None)
+            st.session_state["ultimo_aviso_reuniao"] = (
+                "Base do SGQ limpa com sucesso! Todos os contadores voltaram a zero."
+            )
+            st.rerun()
+        except Exception as e:
+            st.error(f"Erro ao limpar dados: {e}")
 
 # 10. PASTA DE CONCLUÍDOS
 elif pasta_ativa == "arquivos_concluidos":
