@@ -1314,7 +1314,7 @@ elif pasta_ativa == "inserir_reuniao":
         key="chk_apagar_concluidos",
     )
     confirmar_limpeza = st.checkbox(
-        "Confirmo que desejo limpar os dados de teste do SGQ",
+        "Confirmo que desejo limpar os dados do SGQ",
         key="chk_confirmar_limpeza",
     )
 
