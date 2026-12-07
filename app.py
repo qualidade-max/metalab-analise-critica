@@ -1,22 +1,26 @@
 import base64
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
+import hashlib
+import hmac
 import json
 import os
 import re
+import secrets
 from google import genai
 from google.genai import types
 import pandas as pd
 from pydantic import BaseModel, Field
+from sqlalchemy import Column, DateTime, Integer, String, Text, create_engine, select
+from sqlalchemy.orm import declarative_base, sessionmaker
 import streamlit as st
 
 # -------------------------------------------------------------
-# ESTRUTURAÇÃO DE DIRETÓRIOS E BANCO LOCAL
+# ESTRUTURAÇÃO DE DIRETÓRIOS E BANCO SQL
 # -------------------------------------------------------------
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 PASTA_BASE = os.path.join(BASE_DIR, "dados_analise_critica")
-PASTA_FINALIZADOS = os.path.join(PASTA_BASE, "finalizados")
-ARQUIVO_BANCO = os.path.join(PASTA_BASE, "deliberacoes_sgq.json")
-os.makedirs(PASTA_FINALIZADOS, exist_ok=True)
+SQLITE_LOCAL = os.path.join(PASTA_BASE, "deliberacoes_sgq.db")
+os.makedirs(PASTA_BASE, exist_ok=True)
 
 CANDIDATOS_LOGO = [
     os.path.join(BASE_DIR, "Meta lab .jpeg"),
@@ -25,10 +29,83 @@ CANDIDATOS_LOGO = [
     os.path.join(BASE_DIR, "logo_metalab.jpeg"),
     os.path.join(BASE_DIR, "logo_metalab.png"),
     os.path.join(os.path.dirname(BASE_DIR), "Meta lab .jpeg"),
-    os.path.join(
-        os.path.dirname(BASE_DIR), "gravacao peso", "Entradas", "Marcação.jpeg"
-    ),
 ]
+
+CATEGORIAS_VAZIAS = {
+    "necessidades_clientes": [],
+    "planejamento_estrategico_2027": [],
+    "auditorias": [],
+    "conformidade_produtos_ensaios": [],
+    "nao_conformidades_acoes": [],
+    "metas_indicadores": [],
+    "riscos_e_oportunidades": [],
+    "fornecedores": [],
+    "plano_manutencao": [],
+    "recursos_investimentos": [],
+    "alteracoes_documentais": [],
+    "acoes_anteriores": [],
+}
+
+Base = declarative_base()
+
+
+class EstadoSGQModel(Base):
+    __tablename__ = "sgq_estado"
+
+    id = Column(Integer, primary_key=True)
+    dados_json = Column(Text, nullable=False)
+    atualizado_em = Column(DateTime, nullable=False, default=datetime.utcnow)
+
+
+class TarefaConcluidaModel(Base):
+    __tablename__ = "sgq_concluidos"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    cliente = Column(String(200), nullable=False, default="Geral")
+    data_conclusao = Column(String(64), nullable=False)
+    concluido_por = Column(String(200), nullable=False, default="Desconhecido")
+    payload_json = Column(Text, nullable=False)
+    criado_em = Column(DateTime, nullable=False, default=datetime.utcnow)
+
+
+def _ler_segredo(chave: str, padrao: str = "") -> str:
+    val_env = os.environ.get(chave, "").strip()
+    if val_env:
+        return val_env
+    try:
+        val_sec = str(st.secrets.get(chave, padrao)).strip()
+        return val_sec
+    except Exception:
+        return padrao
+
+
+def obter_api_key() -> str:
+    return _ler_segredo("GEMINI_API_KEY", "")
+
+
+def obter_dominio_permitido() -> str:
+    dom = _ler_segredo("DOMINIO_PERMITIDO", "@metalabne.com").lower()
+    if not dom.startswith("@"):
+        dom = f"@{dom}"
+    return dom
+
+
+def obter_database_url() -> str:
+    url = _ler_segredo("DATABASE_URL", "")
+    if url:
+        if url.startswith("postgres://"):
+            url = url.replace("postgres://", "postgresql://", 1)
+        return url
+    return f"sqlite:///{SQLITE_LOCAL}"
+
+
+@st.cache_resource
+def obter_session_factory():
+    db_url = obter_database_url()
+    connect_args = {"check_same_thread": False} if db_url.startswith("sqlite") else {}
+    engine = create_engine(db_url, pool_pre_ping=True, connect_args=connect_args)
+    Base.metadata.create_all(engine)
+    return sessionmaker(bind=engine, autoflush=False, autocommit=False)
 
 
 def obter_logo_base64() -> tuple[str | None, str]:
@@ -40,6 +117,107 @@ def obter_logo_base64() -> tuple[str | None, str]:
                 encoded = base64.b64encode(img_file.read()).decode("utf-8")
             return f"data:{mime};base64,{encoded}", caminho
     return None, ""
+
+
+# -------------------------------------------------------------
+# CONTROLE DE ACESSO (@metalabne.com)
+# -------------------------------------------------------------
+def _email_autorizado(email: str | None) -> bool:
+    if not email:
+        return False
+    return email.strip().lower().endswith(obter_dominio_permitido())
+
+
+def _hash_codigo(codigo: str, sal: str) -> str:
+    return hashlib.sha256(f"{sal}:{codigo}".encode("utf-8")).hexdigest()
+
+
+def exigir_acesso_corporativo() -> str:
+    dominio = obter_dominio_permitido()
+
+    # 1) Integração nativa OIDC (ex.: Google Workspace / Auth0) quando configurada em st.secrets
+    try:
+        if hasattr(st, "user") and getattr(st.user, "is_logged_in", False):
+            email_oidc = str(getattr(st.user, "email", "") or "").strip().lower()
+            if _email_autorizado(email_oidc):
+                return email_oidc
+            st.error(f"Acesso negado: apenas contas {dominio} são permitidas.")
+            if hasattr(st, "logout") and st.button("Sair"):
+                st.logout()
+            st.stop()
+    except Exception:
+        pass
+
+    # 2) Sessão autenticada via verificação por código para @metalabne.com
+    usuario_sessao = str(st.session_state.get("usuario_metalab_email", "")).strip().lower()
+    expiracao = st.session_state.get("usuario_metalab_expira")
+    if usuario_sessao and _email_autorizado(usuario_sessao):
+        if isinstance(expiracao, datetime) and datetime.now(timezone.utc) < expiracao:
+            return usuario_sessao
+        st.session_state.pop("usuario_metalab_email", None)
+        st.session_state.pop("usuario_metalab_expira", None)
+
+    st.markdown(
+        f"""
+        <div style="max-width:520px;margin:48px auto;padding:28px;border-radius:14px;
+                    background:rgba(22,34,69,0.95);border:1px solid rgba(196,209,238,0.35);">
+            <h2 style="margin:0 0 8px 0;color:#FFF;">Acesso Restrito — METALAB SGQ</h2>
+            <p style="margin:0;color:#C8D4EB;font-size:0.92rem;">
+                Entre com seu e-mail corporativo <strong>{dominio}</strong> para acessar de qualquer local.
+            </p>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+    col_login, _ = st.columns([1.2, 0.8])
+    with col_login:
+        if hasattr(st, "login"):
+            try:
+                if "auth" in st.secrets and st.button("Entrar com Conta Corporativa", type="primary", use_container_width=True):
+                    st.login()
+            except Exception:
+                pass
+
+        email_input = st.text_input(
+            f"E-mail institucional ({dominio})",
+            placeholder=f"nome{dominio}",
+            key="login_email_input",
+        ).strip().lower()
+
+        if st.button("Gerar Código de Acesso", type="primary"):
+            if not _email_autorizado(email_input):
+                st.error(f"Use um endereço de e-mail válido terminado em {dominio}.")
+            else:
+                codigo = f"{secrets.randbelow(900000) + 100000}"
+                sal = secrets.token_hex(16)
+                st.session_state["otp_email"] = email_input
+                st.session_state["otp_sal"] = sal
+                st.session_state["otp_hash"] = _hash_codigo(codigo, sal)
+                st.session_state["otp_expira"] = datetime.now(timezone.utc) + timedelta(minutes=10)
+                # Em produção, envie `codigo` por e-mail via SMTP/API transacional e não exiba na tela.
+                st.info(f"Código gerado para `{email_input}` (válido por 10 min): **`{codigo}`**")
+
+        if "otp_hash" in st.session_state:
+            codigo_digitado = st.text_input("Digite o código de 6 dígitos", max_chars=6, key="otp_codigo_input").strip()
+            if st.button("Validar e Entrar"):
+                exp_otp = st.session_state.get("otp_expira")
+                if not isinstance(exp_otp, datetime) or datetime.now(timezone.utc) > exp_otp:
+                    st.error("Código expirado. Gere um novo código.")
+                else:
+                    esperado = st.session_state.get("otp_hash", "")
+                    sal = st.session_state.get("otp_sal", "")
+                    atual = _hash_codigo(codigo_digitado, sal)
+                    if hmac.compare_digest(esperado, atual):
+                        st.session_state["usuario_metalab_email"] = st.session_state["otp_email"]
+                        st.session_state["usuario_metalab_expira"] = datetime.now(timezone.utc) + timedelta(hours=12)
+                        for k in ("otp_email", "otp_sal", "otp_hash", "otp_expira"):
+                            st.session_state.pop(k, None)
+                        st.rerun()
+                    else:
+                        st.error("Código inválido.")
+
+    st.stop()
 
 
 # -------------------------------------------------------------
@@ -108,47 +286,106 @@ class AtaAnaliseCritica(BaseModel):
 
 
 # -------------------------------------------------------------
-# FUNÇÕES DE BANCO E ARQUIVAMENTO
+# FUNÇÕES DE BANCO SQL E ARQUIVAMENTO
 # -------------------------------------------------------------
+def _normalizar_dados(bruto: dict) -> dict:
+    base = {k: list(v) for k, v in CATEGORIAS_VAZIAS.items()}
+    if isinstance(bruto, dict):
+        for chave in base:
+            if isinstance(bruto.get(chave), list):
+                base[chave] = bruto[chave]
+    return base
+
+
 def carregar_dados() -> dict:
-    if os.path.exists(ARQUIVO_BANCO):
-        with open(ARQUIVO_BANCO, "r", encoding="utf-8") as f:
-            return json.load(f)
-    return {
-        "necessidades_clientes": [],
-        "planejamento_estrategico_2027": [],
-        "auditorias": [],
-        "conformidade_produtos_ensaios": [],
-        "nao_conformidades_acoes": [],
-        "metas_indicadores": [],
-        "riscos_e_oportunidades": [],
-        "fornecedores": [],
-        "plano_manutencao": [],
-        "recursos_investimentos": [],
-        "alteracoes_documentais": [],
-        "acoes_anteriores": [],
-    }
+    SessionLocal = obter_session_factory()
+    with SessionLocal() as session:
+        registro = session.execute(
+            select(EstadoSGQModel).where(EstadoSGQModel.id == 1)
+        ).scalar_one_or_none()
+        if registro is None:
+            inicial = _normalizar_dados({})
+            novo = EstadoSGQModel(
+                id=1,
+                dados_json=json.dumps(inicial, ensure_ascii=False),
+                atualizado_em=datetime.utcnow(),
+            )
+            session.add(novo)
+            session.commit()
+            return inicial
+        try:
+            return _normalizar_dados(json.loads(registro.dados_json))
+        except Exception:
+            return _normalizar_dados({})
 
 
 def salvar_dados(dados: dict) -> None:
-    with open(ARQUIVO_BANCO, "w", encoding="utf-8") as f:
-        json.dump(dados, f, ensure_ascii=False, indent=2)
+    normalizado = _normalizar_dados(dados)
+    SessionLocal = obter_session_factory()
+    with SessionLocal() as session:
+        registro = session.execute(
+            select(EstadoSGQModel).where(EstadoSGQModel.id == 1)
+        ).scalar_one_or_none()
+        payload = json.dumps(normalizado, ensure_ascii=False)
+        if registro is None:
+            session.add(
+                EstadoSGQModel(
+                    id=1,
+                    dados_json=payload,
+                    atualizado_em=datetime.utcnow(),
+                )
+            )
+        else:
+            registro.dados_json = payload
+            registro.atualizado_em = datetime.utcnow()
+        session.commit()
 
 
-def arquivar_tarefa(tarefa: dict) -> str:
-    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    cliente_clean = (
-        str(tarefa.get("cliente", "cliente"))
-        .replace("/", "_")
-        .replace("\\", "_")
-        .replace(" ", "_")
-    )
-    nome_arquivo = f"concluido_{cliente_clean}_{timestamp}.json"
-    caminho_final = os.path.join(PASTA_FINALIZADOS, nome_arquivo)
-    tarefa["data_conclusao"] = datetime.now().strftime("%d/%m/%Y %H:%M:%S")
-    with open(caminho_final, "w", encoding="utf-8") as f:
-        json.dump(tarefa, f, ensure_ascii=False, indent=2)
-    return caminho_final
+def arquivar_tarefa(tarefa: dict, usuario_email: str = "Desconhecido") -> int:
+    data_conclusao = datetime.now().strftime("%d/%m/%Y %H:%M:%S")
+    cliente = str(tarefa.get("cliente", "Geral")).strip() or "Geral"
+    copia = dict(tarefa)
+    copia["data_conclusao"] = data_conclusao
+    copia["concluido_por"] = usuario_email
+
+    SessionLocal = obter_session_factory()
+    with SessionLocal() as session:
+        registro = TarefaConcluidaModel(
+            cliente=cliente,
+            data_conclusao=data_conclusao,
+            concluido_por=usuario_email,
+            payload_json=json.dumps(copia, ensure_ascii=False),
+            criado_em=datetime.utcnow(),
+        )
+        session.add(registro)
+        session.commit()
+        return int(registro.id)
+
+
+def listar_concluidos() -> list[dict]:
+    SessionLocal = obter_session_factory()
+    with SessionLocal() as session:
+        registros = session.execute(
+            select(TarefaConcluidaModel).order_by(TarefaConcluidaModel.id.desc())
+        ).scalars().all()
+        itens = []
+        for r in registros:
+            try:
+                conteudo = json.loads(r.payload_json)
+            except Exception:
+                conteudo = {"cliente": r.cliente}
+            conteudo.setdefault("cliente", r.cliente)
+            conteudo.setdefault("data_conclusao", r.data_conclusao)
+            conteudo.setdefault("concluido_por", r.concluido_por)
+            conteudo["_sql_id"] = r.id
+            itens.append(conteudo)
+        return itens
+
+
+def contar_concluidos() -> int:
+    SessionLocal = obter_session_factory()
+    with SessionLocal() as session:
+        return len(session.execute(select(TarefaConcluidaModel.id)).all())
 
 
 # -------------------------------------------------------------
@@ -158,18 +395,7 @@ def processar_manualmente(texto_transcricao: str) -> dict:
     resultado = {
         "titulo_reuniao": "Análise Crítica (Processamento Manual Local)",
         "data_reuniao": datetime.now().strftime("%d/%m/%Y"),
-        "necessidades_clientes": [],
-        "planejamento_estrategico_2027": [],
-        "auditorias": [],
-        "conformidade_produtos_ensaios": [],
-        "nao_conformidades_acoes": [],
-        "metas_indicadores": [],
-        "riscos_e_oportunidades": [],
-        "fornecedores": [],
-        "plano_manutencao": [],
-        "recursos_investimentos": [],
-        "alteracoes_documentais": [],
-        "acoes_anteriores": [],
+        **{k: [] for k in CATEGORIAS_VAZIAS},
     }
 
     linhas = [
@@ -269,7 +495,7 @@ def processar_manualmente(texto_transcricao: str) -> dict:
 def analisar_transcricao_com_gemini(
     texto_transcricao: str, status_placeholder=None
 ) -> tuple[dict, str]:
-    api_key = os.environ.get("GEMINI_API_KEY")
+    api_key = obter_api_key()
     if not api_key:
         return (
             processar_manualmente(texto_transcricao),
@@ -587,6 +813,7 @@ st.set_page_config(
 )
 
 aplicar_estilo_metalab(logo_uri)
+usuario_ativo = exigir_acesso_corporativo()
 
 banco = carregar_dados()
 
@@ -614,7 +841,7 @@ def contar_itens_pasta(chave: str) -> int:
             + len(banco.get("acoes_anteriores", []))
         )
     if chave == "arquivos_concluidos":
-        return len(os.listdir(PASTA_FINALIZADOS))
+        return contar_concluidos()
     if chave == "inserir_reuniao":
         return 0
     return len(banco.get(chave, []))
@@ -626,6 +853,17 @@ with st.sidebar:
     else:
         st.markdown("### METALAB")
         st.caption("LABORATÓRIO DE ENSAIOS")
+
+    st.caption(f"Usuário: `{usuario_ativo}`")
+    if st.button("Sair / Trocar conta"):
+        st.session_state.pop("usuario_metalab_email", None)
+        st.session_state.pop("usuario_metalab_expira", None)
+        if hasattr(st, "logout"):
+            try:
+                st.logout()
+            except Exception:
+                pass
+        st.rerun()
 
     st.divider()
     st.markdown("**Navegação SGQ — F.PQ.11.01**")
@@ -660,7 +898,7 @@ qtd_2027 = len(banco.get("planejamento_estrategico_2027", []))
 qtd_rnc_aud = len(banco.get("nao_conformidades_acoes", [])) + len(
     banco.get("auditorias", [])
 )
-qtd_concluidos = len(os.listdir(PASTA_FINALIZADOS))
+qtd_concluidos = contar_concluidos()
 
 logo_html = (
     f'<div class="ml-logo-badge"><img src="{logo_uri}" alt="Logo Metalab"/></div>'
@@ -712,7 +950,7 @@ if pasta_ativa == "necessidades_clientes":
         """
         <div class="ml-section-bar">
             <h3>📌 Necessidades dos Clientes</h3>
-            <p>Marque o checkbox da linha para concluir e arquivar automaticamente na pasta de finalizados.</p>
+            <p>Marque o checkbox da linha para concluir e arquivar automaticamente no banco de concluídos.</p>
         </div>
         """,
         unsafe_allow_html=True,
@@ -758,9 +996,9 @@ if pasta_ativa == "necessidades_clientes":
             if indices_concluidos:
                 for i in sorted(indices_concluidos, reverse=True):
                     item_resolvido = banco["necessidades_clientes"].pop(i)
-                    arq_salvo = arquivar_tarefa(item_resolvido)
+                    reg_id = arquivar_tarefa(item_resolvido, usuario_email=usuario_ativo)
                     st.success(
-                        f"Demanda de {item_resolvido.get('cliente', 'Cliente')} arquivada em: {arq_salvo}"
+                        f"Demanda de {item_resolvido.get('cliente', 'Cliente')} arquivada no banco SQL (ID #{reg_id})."
                     )
                 salvar_dados(banco)
                 st.rerun()
@@ -964,7 +1202,7 @@ elif pasta_ativa == "inserir_reuniao":
                         banco[chave].extend(lista_itens)
                 salvar_dados(banco)
                 st.session_state["ultimo_aviso_reuniao"] = (
-                    f"Reunião distribuída com sucesso! ({origem})"
+                    f"Reunião distribuída e salva no banco SQL com sucesso! ({origem})"
                 )
                 st.rerun()
             except Exception as e:
@@ -977,20 +1215,17 @@ elif pasta_ativa == "arquivos_concluidos":
         """
         <div class="ml-section-bar">
             <h3>📁 Arquivos de Tarefas Concluídas</h3>
-            <p>Histórico de demandas de clientes concluídas e arquivadas em JSON.</p>
+            <p>Histórico de demandas de clientes concluídas e arquivadas no banco SQL.</p>
         </div>
         """,
         unsafe_allow_html=True,
     )
-    arquivos = sorted(os.listdir(PASTA_FINALIZADOS), reverse=True)
-    if not arquivos:
+    concluidos = listar_concluidos()
+    if not concluidos:
         st.info("Nenhuma demanda arquivada ainda.")
     else:
-        for arq in arquivos:
-            caminho_arq = os.path.join(PASTA_FINALIZADOS, arq)
-            with open(caminho_arq, "r", encoding="utf-8") as f:
-                conteudo = json.load(f)
+        for conteudo in concluidos:
             with st.expander(
-                f"✅ {conteudo.get('cliente', 'Geral')} — Finalizado em {conteudo.get('data_conclusao', '')}"
+                f"✅ {conteudo.get('cliente', 'Geral')} — Finalizado em {conteudo.get('data_conclusao', '')} por {conteudo.get('concluido_por', '')}"
             ):
                 st.json(conteudo)
