@@ -1,6 +1,7 @@
 streamlit
-google-genai
 pandas
 pydantic
 SQLAlchemy
+psycopg[binary]
 psycopg2-binary
+google-genai
